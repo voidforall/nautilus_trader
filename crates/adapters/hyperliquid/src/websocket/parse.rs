@@ -779,6 +779,7 @@ mod tests {
                 name: "BTC daily".to_string(),
                 description: String::new(),
                 side_specs: vec![],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };

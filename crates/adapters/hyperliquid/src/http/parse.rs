@@ -348,11 +348,15 @@ pub fn parse_spot_instruments(meta: &SpotMeta) -> Result<Vec<HyperliquidInstrume
 }
 
 // Default precision for HIP-4 outcome side tokens until the venue exposes
-// per-market values via `outcomeMeta`. Outcomes settle in `[0, 1]` so 4
-// decimals of price granularity (tick `0.0001`) and 2 decimals of size
-// granularity (lot `0.01`) are conservative starting values; refine when
-// real venue payloads land.
-pub const OUTCOME_PRICE_DECIMALS: u32 = 4;
+// per-market values via `outcomeMeta`. Outcomes settle in `[0, 1]`.
+//
+// Mainnet `l2Book` payloads show the venue quoting 5 decimals: a snapshot of
+// `#10410` (BTC daily binary, 2026-08-09) carried 23 of 40 levels at 5
+// decimals, e.g. bids `0.85945`, `0.85822`, `0.85716`. At 4 decimals adjacent
+// levels collapse — `0.83998` and `0.83999` both round to `0.8400`, merging
+// two distinct book levels into one. Size granularity of 2 decimals matches
+// observed payloads.
+pub const OUTCOME_PRICE_DECIMALS: u32 = 5;
 pub const OUTCOME_SIZE_DECIMALS: u32 = 2;
 
 /// Parse outcome instrument definitions from Hyperliquid `outcomeMeta` response.
@@ -438,7 +442,7 @@ fn build_outcome_def(
         symbol: Ustr::from(symbol.as_str()),
         raw_symbol: Ustr::from(coin.as_str()),
         base: Ustr::from(token.as_str()),
-        quote: "USDH".into(),
+        quote: outcome_quote_code(market).into(),
         settlement: None,
         market_type: HyperliquidMarketType::Outcome,
         asset_index: asset_id.to_raw(),
@@ -688,20 +692,50 @@ pub fn get_currency(code: &str) -> Currency {
     })
 }
 
-/// Returns the HIP-4 outcome settlement currency, registering it on first call.
+/// Fallback quote token for outcomes whose payload omits `quoteToken`.
+const OUTCOME_QUOTE_FALLBACK: &str = "USDH";
+
+/// Resolves the quote/settlement token code for an outcome market.
 ///
-/// Outcome markets settle in USDH (token index 360 on the `USDH/USDC` spot pair
-/// `@230`), not USDC. The registration is explicit so the precision is
-/// deterministic rather than dependent on whichever caller first triggers
-/// `get_currency`'s auto-register path.
-pub fn get_usdh_currency() -> Currency {
-    Currency::try_from_str("USDH").unwrap_or_else(|| {
-        let currency = Currency::new("USDH", 8, 0, "Hyperliquid USD", CurrencyType::Crypto);
+/// The venue reports this per market and it is not constant: testnet serves
+/// both `USDH` (older outcomes) and `USDC` (newer ones) simultaneously, while
+/// mainnet outcomes are `USDC`. Payloads predating the field fall back to
+/// `USDH`, matching the venue's original outcome collateral.
+pub fn outcome_quote_code(market: &OutcomeMarket) -> &str {
+    let code = market.quote_token.trim();
+    if code.is_empty() {
+        OUTCOME_QUOTE_FALLBACK
+    } else {
+        code
+    }
+}
+
+/// Returns a Hyperliquid collateral currency, registering it on first call.
+///
+/// Registration is explicit so the precision is deterministic rather than
+/// dependent on whichever caller first triggers `get_currency`'s auto-register
+/// path. Codes already known to Nautilus (such as `USDC`) resolve directly.
+pub fn get_hyperliquid_collateral_currency(code: &str) -> Currency {
+    Currency::try_from_str(code).unwrap_or_else(|| {
+        let name = if code == OUTCOME_QUOTE_FALLBACK {
+            "Hyperliquid USD"
+        } else {
+            code
+        };
+        let currency = Currency::new(code, 8, 0, name, CurrencyType::Crypto);
         if let Err(e) = Currency::register(currency, false) {
-            log::error!("Failed to register USDH currency: {e}");
+            log::error!("Failed to register {code} currency: {e}");
         }
         currency
     })
+}
+
+/// Returns the USDH currency (token index 360 on the `USDH/USDC` spot pair
+/// `@230`), registering it on first call.
+///
+/// Used by HIP-3 dexes that settle in USDH, and as the outcome fallback.
+pub fn get_usdh_currency() -> Currency {
+    get_hyperliquid_collateral_currency(OUTCOME_QUOTE_FALLBACK)
 }
 
 /// Resolves the commission currency for a fill given the venue's `feeToken` field.
@@ -1945,6 +1979,7 @@ mod tests {
                         name: "No".to_string(),
                     },
                 ],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -1959,9 +1994,12 @@ mod tests {
         assert_eq!(yes.asset_index, 100_000_010);
         assert_eq!(yes.price_decimals, OUTCOME_PRICE_DECIMALS);
         assert_eq!(yes.size_decimals, OUTCOME_SIZE_DECIMALS);
-        assert_eq!(yes.tick_size, dec!(0.0001));
+        assert_eq!(yes.tick_size, dec!(0.00001));
         assert_eq!(yes.lot_size, dec!(0.01));
+        // Fixture omits `quoteToken`, so the venue's original outcome
+        // collateral is used as the fallback.
         assert_eq!(yes.quote.as_str(), "USDH");
+        assert_eq!(outcome_quote_code(&meta.outcomes[0]), "USDH");
         assert!(yes.active);
 
         let yes_meta = yes.outcome.as_ref().unwrap();
@@ -1984,6 +2022,60 @@ mod tests {
     }
 
     #[rstest]
+    #[case("USDC", "USDC")]
+    #[case("USDH", "USDH")]
+    #[case("", "USDH")]
+    fn test_parse_outcome_instruments_uses_venue_quote_token(
+        #[case] quote_token: &str,
+        #[case] expected: &str,
+    ) {
+        // Mainnet outcomes quote in USDC; testnet serves both USDC and USDH
+        // simultaneously, so the code must come from the payload.
+        let meta = OutcomeMeta {
+            outcomes: vec![OutcomeMarket {
+                outcome: 1041,
+                name: "Recurring".to_string(),
+                description: "class:priceBinary|underlying:BTC|expiry:20260810-0600\
+                    |targetPrice:64776|period:1d"
+                    .to_string(),
+                side_specs: vec![],
+                quote_token: quote_token.to_string(),
+            }],
+            questions: vec![],
+        };
+
+        let defs = parse_outcome_instruments(&meta).unwrap();
+
+        assert_eq!(defs.len(), 2);
+        for def in &defs {
+            assert_eq!(def.quote.as_str(), expected);
+        }
+    }
+
+    #[rstest]
+    fn test_parse_outcome_instruments_mainnet_payload_quotes_usdc() {
+        // Captured from mainnet `outcomeMeta` on 2026-08-09. Outcome indices
+        // and expiries rotate daily, so this asserts only on the quote token.
+        let meta: OutcomeMeta = load_test_data("http_outcome_meta_mainnet.json");
+
+        assert!(!meta.outcomes.is_empty());
+        for market in &meta.outcomes {
+            assert_eq!(
+                outcome_quote_code(market),
+                "USDC",
+                "outcome {} should quote in USDC",
+                market.outcome
+            );
+        }
+
+        let defs = parse_outcome_instruments(&meta).unwrap();
+        assert!(!defs.is_empty());
+        for def in &defs {
+            assert_eq!(def.quote.as_str(), "USDC");
+        }
+    }
+
+    #[rstest]
     fn test_parse_outcome_instruments_handles_missing_side_specs() {
         let meta = OutcomeMeta {
             outcomes: vec![OutcomeMarket {
@@ -1991,6 +2083,7 @@ mod tests {
                 name: "Recurring".to_string(),
                 description: String::new(),
                 side_specs: vec![],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2058,6 +2151,7 @@ mod tests {
                         name: "No".to_string(),
                     },
                 ],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2105,6 +2199,7 @@ mod tests {
                         name: "No".to_string(),
                     },
                 ],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2135,12 +2230,14 @@ mod tests {
                     name: "Recurring Fallback".to_string(),
                     description: "other".to_string(),
                     side_specs: vec![],
+                                    quote_token: String::new(),
                 },
                 OutcomeMarket {
                     outcome: 7,
                     name: "Recurring Named Outcome".to_string(),
                     description: "index:0".to_string(),
                     side_specs: vec![],
+                                    quote_token: String::new(),
                 },
             ],
             questions: vec![OutcomeQuestion {
@@ -2206,6 +2303,7 @@ mod tests {
                         name: "No".to_string(),
                     },
                 ],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2272,6 +2370,7 @@ mod tests {
                 name: "Edge".to_string(),
                 description: String::new(),
                 side_specs: vec![],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2316,6 +2415,7 @@ mod tests {
                 name: "Edge".to_string(),
                 description: String::new(),
                 side_specs: vec![],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2368,6 +2468,7 @@ mod tests {
                         name: "No".to_string(),
                     },
                 ],
+                            quote_token: String::new(),
             }],
             questions: vec![],
         };
@@ -2389,12 +2490,14 @@ mod tests {
                     name: "Recurring Fallback".to_string(),
                     description: "other".to_string(),
                     side_specs: vec![],
+                                    quote_token: String::new(),
                 },
                 OutcomeMarket {
                     outcome: 7,
                     name: "Recurring Named Outcome".to_string(),
                     description: "index:0".to_string(),
                     side_specs: vec![],
+                                    quote_token: String::new(),
                 },
             ],
             questions: vec![OutcomeQuestion {

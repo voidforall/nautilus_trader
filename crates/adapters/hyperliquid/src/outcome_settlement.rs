@@ -260,7 +260,7 @@ mod tests {
         // not the USDH settlement currency precision (8)
         assert_eq!(fill.last_qty.precision, 2);
         assert_eq!(fill.last_px.as_decimal(), dec!(1));
-        assert_eq!(fill.last_px.precision, 4);
+        assert_eq!(fill.last_px.precision, OUTCOME_PRICE_DECIMALS as u8);
         assert_eq!(fill.commission.currency.code.as_str(), "USDH");
         assert!(fill.commission.as_decimal().is_zero());
         assert!(tracker.contains(1, 0));

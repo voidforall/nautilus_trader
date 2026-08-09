@@ -308,6 +308,14 @@ pub struct OutcomeMarket {
     /// Side specifications for the binary outcome.
     #[serde(default)]
     pub side_specs: Vec<OutcomeSideSpec>,
+    /// Quote/settlement token for this outcome, e.g. `USDC` or `USDH`.
+    ///
+    /// The venue varies this per market: testnet currently serves both
+    /// `USDH` (older outcomes) and `USDC` (newer ones), while mainnet
+    /// outcomes are `USDC`. Defaulted so payloads predating the field
+    /// still deserialize.
+    #[serde(default)]
+    pub quote_token: String,
 }
 
 /// A single side specification for an outcome market.
